@@ -12,8 +12,18 @@ import {
   LoroTree,
   type Value,
 } from "loro-crdt";
-import { type Attrs, Mark, Node, Schema } from "prosemirror-model";
-import { type EditorState, TextSelection } from "prosemirror-state";
+import {
+  type Attrs,
+  Mark,
+  Node,
+  type ResolvedPos,
+  Schema,
+} from "prosemirror-model";
+import {
+  type EditorState,
+  TextSelection,
+  type Transaction,
+} from "prosemirror-state";
 import type { EditorView } from "prosemirror-view";
 
 export type LoroChildrenListType = LoroList<
@@ -68,11 +78,30 @@ export const WEAK_NODE_TO_LORO_CONTAINER_MAPPING = new WeakMap<
   ContainerID
 >();
 
+// A reconciliation visits the same LoroText from equality checks and the
+// eventual update. Keep that expensive materialization local to one pass;
+// never let a stale delta escape a mutation or a later transaction.
+type DeltaCache = Map<ContainerID, Delta<string>[]>;
+
+function cachedTextDelta(obj: LoroText, cache: DeltaCache): Delta<string>[] {
+  const cached = cache.get(obj.id);
+  if (cached != null) return cached;
+  const delta = obj.toDelta();
+  cache.set(obj.id, delta);
+  return delta;
+}
+
+function invalidateTextDelta(obj: LoroText, cache: DeltaCache) {
+  cache.delete(obj.id);
+}
+
 export function updateLoroToPmState(
   doc: LoroDocType,
   mapping: LoroNodeMapping,
   editorState: EditorState,
   containerId?: ContainerID,
+  transactions?: readonly Transaction[],
+  oldEditorState?: EditorState,
 ) {
   const node = editorState.doc;
   const map = containerId
@@ -86,7 +115,18 @@ export function updateLoroToPmState(
     map.set("nodeName", node.type.name);
   }
 
-  updateLoroMap(map, node, mapping);
+  if (
+    !tryUpdateLoroTextFromTransaction(
+      doc,
+      map,
+      mapping,
+      oldEditorState,
+      editorState,
+      transactions,
+    )
+  ) {
+    updateLoroMap(map, node, mapping, new Map());
+  }
   if (isInit) {
     doc.commit({ origin: "sys:init" });
   } else {
@@ -208,21 +248,26 @@ export function updateLoroText(
   obj: LoroText,
   nodes: Node[],
   mapping: LoroNodeMapping,
+  cache: DeltaCache = new Map(),
 ) {
   mapping.set(obj.id, nodes);
 
+  const before = cachedTextDelta(obj, cache);
+  const str = before.map((part) => part.insert ?? "").join("");
   const content = nodes.map((p) => ({
     insert: p.text!,
     attributes: nodeMarksToAttributes(p.marks),
   }));
   const { insert, remove, index } = simpleDiff(
-    obj.toString(),
+    str,
     content.map((c) => c.insert).join(""),
   );
   if (remove > 0) {
+    invalidateTextDelta(obj, cache);
     obj.delete(index, remove);
   }
   if (insert.length) {
+    invalidateTextDelta(obj, cache);
     obj.insert(index, insert);
   }
 
@@ -233,8 +278,9 @@ export function updateLoroText(
   // change would emit style ops on every keystroke. After the text diff above,
   // inserts already inherit the styles configured by `configLoroTextStyle`, so
   // typing, deleting, and plain pastes need no style ops at all.
-  const styles = diffTextStyles(obj.toDelta(), content);
+  const styles = diffTextStyles(cachedTextDelta(obj, cache), content);
   if (styles != null) {
+    invalidateTextDelta(obj, cache);
     obj.applyDelta(styles);
   }
 }
@@ -319,6 +365,171 @@ function attributesPatch(
   return patch;
 }
 
+/**
+ * The normal typing case is a single closed ReplaceStep inside one existing
+ * text-only block. Updating that LoroText directly preserves its identity and
+ * avoids the repeated `toDelta()` traversal that a whole-tree reconciliation
+ * needs. Reject anything even slightly less regular before mutation.
+ */
+function tryUpdateLoroTextFromTransaction(
+  doc: LoroDocType,
+  root: LoroNode,
+  mapping: LoroNodeMapping,
+  oldEditorState: EditorState | undefined,
+  editorState: EditorState,
+  transactions: readonly Transaction[] | undefined,
+): boolean {
+  if (oldEditorState == null || transactions == null) return false;
+  const changed = transactions.filter((tr) => tr.docChanged);
+  if (changed.length !== 1 || changed[0].steps.length !== 1) return false;
+  const transaction = changed[0];
+  const step = transaction.steps[0];
+  // Do not use `instanceof`: applications can bundle a second copy of
+  // prosemirror-transform. ReplaceAroundStep has the same slice fields, so
+  // use ProseMirror's serialized discriminator before inspecting it.
+  if (
+    step.toJSON().stepType !== "replace" ||
+    !("from" in step) ||
+    !("to" in step) ||
+    !("slice" in step)
+  )
+    return false;
+  const replace = step as typeof step & {
+    from: number;
+    to: number;
+    slice: {
+      openStart: number;
+      openEnd: number;
+      content: { content: readonly Node[] };
+    };
+  };
+  if (replace.slice.openStart !== 0 || replace.slice.openEnd !== 0)
+    return false;
+  if (replace.slice.content.content.some((child) => !child.isText))
+    return false;
+
+  const oldPos = oldEditorState.doc.resolve(replace.from);
+  const newPos = editorState.doc.resolve(replace.from);
+  if (
+    oldPos.depth !== newPos.depth ||
+    !oldPos.parent.isTextblock ||
+    !allText(oldPos.parent) ||
+    !allText(newPos.parent) ||
+    replace.to > oldPos.end(oldPos.depth) ||
+    !sameAncestors(oldPos, newPos)
+  )
+    return false;
+
+  for (let depth = 0; depth <= oldPos.depth; depth++) {
+    const ancestor = oldPos.node(depth);
+    const id =
+      depth === 0 ? root.id : WEAK_NODE_TO_LORO_CONTAINER_MAPPING.get(ancestor);
+    if (id == null || mapping.get(id) !== ancestor) return false;
+  }
+  const parentId = WEAK_NODE_TO_LORO_CONTAINER_MAPPING.get(oldPos.parent);
+  if (parentId == null) return false;
+  const parent = doc.getContainerById(parentId) as LoroNode | undefined;
+  if (!(parent instanceof LoroMap)) return false;
+  const oldTextNodes = oldPos.parent.content.content;
+  const text = getLoroMapChildren(parent)
+    .toArray()
+    .find(
+      (child) =>
+        child instanceof LoroText &&
+        mappedTextMatches(mapping.get(child.id), oldTextNodes),
+    );
+  if (!(text instanceof LoroText)) return false;
+
+  const from = oldPos.parentOffset;
+  const to = from + replace.to - replace.from;
+  if (from < 0 || to < from || to > text.length) return false;
+  const newTextNodes = newPos.parent.content.content;
+  const markNames = markNamesForNodes(oldTextNodes, newTextNodes);
+  text.applyDelta([
+    ...(from === 0 ? [] : [{ retain: from }]),
+    ...(to === from ? [] : [{ delete: to - from }]),
+    ...replace.slice.content.content.map((child) => ({
+      insert: child.text!,
+      attributes: completeMarkAttributes(child.marks, markNames),
+    })),
+  ]);
+  refreshChangedAncestorMappings(
+    mapping,
+    root,
+    text.id,
+    oldPos,
+    newPos,
+    newTextNodes,
+  );
+  return true;
+}
+
+function allText(node: Node): boolean {
+  return node.content.content.every((child) => child.isText);
+}
+
+function sameAncestors(oldPos: ResolvedPos, newPos: ResolvedPos): boolean {
+  for (let depth = 0; depth <= oldPos.depth; depth++) {
+    const oldNode = oldPos.node(depth);
+    const newNode = newPos.node(depth);
+    if (oldNode.type !== newNode.type || !eqAttrs(oldNode.attrs, newNode.attrs))
+      return false;
+  }
+  return true;
+}
+
+function mappedTextMatches(
+  mapped: Node | Node[] | undefined,
+  nodes: readonly Node[],
+): boolean {
+  return (
+    Array.isArray(mapped) &&
+    mapped.length === nodes.length &&
+    mapped.every((node, index) => node === nodes[index])
+  );
+}
+
+function refreshChangedAncestorMappings(
+  mapping: LoroNodeMapping,
+  root: LoroNode,
+  textId: ContainerID,
+  oldPos: ResolvedPos,
+  newPos: ResolvedPos,
+  newTextNodes: readonly Node[],
+) {
+  for (let depth = 0; depth <= oldPos.depth; depth++) {
+    const oldNode = oldPos.node(depth);
+    const newNode = newPos.node(depth);
+    const id =
+      depth === 0 ? root.id : WEAK_NODE_TO_LORO_CONTAINER_MAPPING.get(oldNode);
+    if (id == null) continue;
+    mapping.set(id, newNode);
+    WEAK_NODE_TO_LORO_CONTAINER_MAPPING.set(newNode, id);
+  }
+  // The text container itself keeps its original Loro identity.
+  mapping.set(textId, [...newTextNodes]);
+}
+
+function markNamesForNodes(
+  ...nodeGroups: readonly (readonly Node[])[]
+): Set<string> {
+  const names = new Set<string>();
+  for (const nodes of nodeGroups)
+    for (const node of nodes)
+      for (const mark of node.marks) names.add(mark.type.name);
+  return names;
+}
+
+function completeMarkAttributes(
+  marks: readonly Mark[],
+  markNames: ReadonlySet<string>,
+): { [key: string]: Attrs | null } {
+  const attrs: { [key: string]: Attrs | null } = {};
+  for (const name of markNames) attrs[name] = null;
+  Object.assign(attrs, nodeMarksToAttributes(marks));
+  return attrs;
+}
+
 function nodeMarksToAttributes(marks: readonly Mark[]): {
   [key: string]: Attrs;
 } {
@@ -341,8 +552,8 @@ function valueToAttrs(value: Value | Attrs | null | undefined): Attrs | null {
   return null;
 }
 
-function eqLoroTextNodes(obj: LoroText, nodes: Node[]) {
-  const delta = obj.toDelta();
+function eqLoroTextNodes(obj: LoroText, nodes: Node[], cache: DeltaCache) {
+  const delta = cachedTextDelta(obj, cache);
   return (
     delta.length === nodes.length &&
     delta.every(
@@ -361,7 +572,11 @@ function eqLoroTextNodes(obj: LoroText, nodes: Node[]) {
 /**
  * Whether the loro object is equal to the node.
  */
-function eqLoroObjNode(obj: LoroType, node: Node | Node[]): boolean {
+function eqLoroObjNode(
+  obj: LoroType,
+  node: Node | Node[],
+  cache: DeltaCache,
+): boolean {
   if (obj instanceof LoroMap) {
     if (Array.isArray(node) || !eqNodeName(obj, node)) {
       return false;
@@ -373,13 +588,15 @@ function eqLoroObjNode(obj: LoroType, node: Node | Node[]): boolean {
       loroChildren.length === normalizedContent.length &&
       eqAttrs(getLoroMapAttributes(obj).toJSON(), node.attrs) &&
       normalizedContent.every((childNode, i) =>
-        eqLoroObjNode(loroChildren.get(i)!, childNode),
+        eqLoroObjNode(loroChildren.get(i)!, childNode, cache),
       )
     );
   }
 
   return (
-    obj instanceof LoroText && Array.isArray(node) && eqLoroTextNodes(obj, node)
+    obj instanceof LoroText &&
+    Array.isArray(node) &&
+    eqLoroTextNodes(obj, node, cache)
   );
 }
 
@@ -468,6 +685,7 @@ function computeChildEqualityFactor(
   obj: LoroNode,
   node: Node,
   mapping: LoroNodeMapping,
+  cache: DeltaCache,
 ): {
   factor: number;
   foundMappedChild: boolean;
@@ -498,7 +716,7 @@ function computeChildEqualityFactor(
     } else if (
       leftLoro == null ||
       leftNode == null ||
-      !eqLoroObjNode(leftLoro, leftNode)
+      !eqLoroObjNode(leftLoro, leftNode, cache)
     ) {
       break;
     }
@@ -518,7 +736,7 @@ function computeChildEqualityFactor(
     } else if (
       rightLoro == null ||
       rightNode == null ||
-      !eqLoroObjNode(rightLoro, rightNode)
+      !eqLoroObjNode(rightLoro, rightNode, cache)
     ) {
       break;
     }
@@ -562,6 +780,7 @@ export function updateLoroMap(
   obj: LoroNode,
   node: Node,
   mapping: LoroNodeMapping,
+  cache: DeltaCache = new Map(),
 ) {
   mapping.set(obj.id, node);
   WEAK_NODE_TO_LORO_CONTAINER_MAPPING.set(node, obj.id);
@@ -571,7 +790,7 @@ export function updateLoroMap(
   }
 
   updateLoroMapAttributes(obj, node, mapping);
-  updateLoroMapChildren(obj, node, mapping);
+  updateLoroMapChildren(obj, node, mapping, cache);
 }
 
 export function getLoroMapAttributes(
@@ -614,6 +833,7 @@ export function updateLoroMapChildren(
   obj: LoroNode,
   node: Node,
   mapping: LoroNodeMapping,
+  cache: DeltaCache = new Map(),
 ): void {
   const loroChildren = getLoroMapChildren(obj);
   const loroChildLength = loroChildren.length;
@@ -636,11 +856,11 @@ export function updateLoroMapChildren(
     if (isContainer(leftLoro) && mapping.get(leftLoro.id) !== leftNode) {
       if (
         eqMappedNode(mapping.get(leftLoro.id), leftNode) ||
-        eqLoroObjNode(leftLoro, leftNode)
+        eqLoroObjNode(leftLoro, leftNode, cache)
       ) {
         // We need to refresh all the mappings under this node
         if (!Array.isArray(leftNode)) {
-          updateLoroMap(leftLoro as LoroNode, leftNode as Node, mapping);
+          updateLoroMap(leftLoro as LoroNode, leftNode as Node, mapping, cache);
         }
       } else {
         break;
@@ -659,11 +879,16 @@ export function updateLoroMapChildren(
     if (isContainer(rightLoro) && mapping.get(rightLoro.id) !== rightNode) {
       if (
         eqMappedNode(mapping.get(rightLoro.id), rightNode) ||
-        eqLoroObjNode(rightLoro, rightNode)
+        eqLoroObjNode(rightLoro, rightNode, cache)
       ) {
         // We need to refresh all the mappings under this node
         if (!Array.isArray(rightNode)) {
-          updateLoroMap(rightLoro as LoroNode, rightNode as Node, mapping);
+          updateLoroMap(
+            rightLoro as LoroNode,
+            rightNode as Node,
+            mapping,
+            cache,
+          );
         }
       } else {
         break;
@@ -682,8 +907,8 @@ export function updateLoroMapChildren(
     const rightNode = nodeChildren[nodeChildLength - right - 1];
 
     if (leftLoro instanceof LoroText && Array.isArray(leftNode)) {
-      if (!eqLoroTextNodes(leftLoro, leftNode)) {
-        updateLoroText(leftLoro, leftNode, mapping);
+      if (!eqLoroTextNodes(leftLoro, leftNode, cache)) {
+        updateLoroText(leftLoro, leftNode, mapping, cache);
       }
       left += 1;
     } else {
@@ -698,11 +923,13 @@ export function updateLoroMapChildren(
           leftLoro as LoroNode,
           leftNode as Node,
           mapping,
+          cache,
         );
         const rightEquality = computeChildEqualityFactor(
           rightLoro as LoroNode,
           rightNode as Node,
           mapping,
+          cache,
         );
 
         if (leftEquality.foundMappedChild && !rightEquality.foundMappedChild) {
@@ -720,10 +947,10 @@ export function updateLoroMapChildren(
       }
 
       if (updateLeft) {
-        updateLoroMap(leftLoro as LoroNode, leftNode as Node, mapping);
+        updateLoroMap(leftLoro as LoroNode, leftNode as Node, mapping, cache);
         left += 1;
       } else if (updateRight) {
-        updateLoroMap(rightLoro as LoroNode, rightNode as Node, mapping);
+        updateLoroMap(rightLoro as LoroNode, rightNode as Node, mapping, cache);
         right += 1;
       } else {
         // recreate the element at left
@@ -748,6 +975,7 @@ export function updateLoroMapChildren(
     // Otherwise, the LoroText object will be deleted and all the concurrent edits to the same LoroText object will be lost
     const loroText = loroChildren.get(0) as LoroText;
     mapping.delete(loroText.id);
+    invalidateTextDelta(loroText, cache);
     loroText.delete(0, loroText.length);
   } else if (loroDelLength > 0) {
     loroChildren
