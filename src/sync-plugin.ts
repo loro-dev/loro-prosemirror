@@ -1,6 +1,11 @@
 import type { Cursor, LoroEventBatch, LoroMap } from "loro-crdt";
 import { Fragment, Slice } from "prosemirror-model";
-import { type EditorState, Plugin, type StateField } from "prosemirror-state";
+import {
+  type EditorState,
+  Plugin,
+  type StateField,
+  TextSelection,
+} from "prosemirror-state";
 import type { EditorView } from "prosemirror-view";
 
 import {
@@ -209,14 +214,33 @@ function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
   tr.setMeta(loroSyncPluginKey, {
     type: "non-local-updates",
   });
-  view.dispatch(tr);
-
-  if (anchor == null) {
-    return;
+  // Restore the selection in the same transaction. Doing it from a timer
+  // leaves the caret at the end of the replaced document until the timer
+  // fires, and a timer scheduled for an older event can overwrite a newer
+  // local selection.
+  if (anchor != null) {
+    const anchorPos = cursorToAbsolutePosition(anchor, state.doc, mapping)[0];
+    const focusPos = focus
+      ? cursorToAbsolutePosition(focus, state.doc, mapping)[0]
+      : anchorPos;
+    const size = tr.doc.content.size;
+    if (
+      anchorPos != null &&
+      focusPos != null &&
+      anchorPos >= 0 &&
+      focusPos >= 0 &&
+      anchorPos <= size &&
+      focusPos <= size
+    ) {
+      tr.setSelection(
+        TextSelection.between(
+          tr.doc.resolve(anchorPos),
+          tr.doc.resolve(focusPos),
+        ),
+      );
+    }
   }
-  setTimeout(() => {
-    syncCursorsToPmSelection(view, anchor, focus);
-  });
+  view.dispatch(tr);
 }
 
 /**
