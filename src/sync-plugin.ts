@@ -1,6 +1,12 @@
 import type { Cursor, LoroEventBatch, LoroMap } from "loro-crdt";
 import { Fragment, Slice } from "prosemirror-model";
-import { type EditorState, Plugin, type StateField } from "prosemirror-state";
+import {
+  type EditorState,
+  Plugin,
+  type StateField,
+  TextSelection,
+  type Transaction,
+} from "prosemirror-state";
 import type { EditorView } from "prosemirror-view";
 
 import {
@@ -28,6 +34,8 @@ import { loroUndoPluginKey } from "./undo-plugin-key";
 type PluginTransactionType =
   | {
       type: "doc-changed";
+      transactions?: readonly Transaction[];
+      oldEditorState?: EditorState;
     }
   | {
       type: "non-local-updates";
@@ -76,6 +84,8 @@ export const LoroSyncPlugin = (props: LoroSyncPluginProps): Plugin => {
                 state.mapping,
                 newEditorState,
                 props.containerId,
+                meta.transactions,
+                meta.oldEditorState,
               );
             }
             break;
@@ -92,10 +102,12 @@ export const LoroSyncPlugin = (props: LoroSyncPluginProps): Plugin => {
         return state;
       },
     } as StateField<LoroSyncPluginState>,
-    appendTransaction: (transactions, _oldEditorState, newEditorState) => {
+    appendTransaction: (transactions, oldEditorState, newEditorState) => {
       if (transactions.some((tr) => tr.docChanged)) {
         return newEditorState.tr.setMeta(loroSyncPluginKey, {
           type: "doc-changed",
+          transactions,
+          oldEditorState,
         });
       }
       return null;
@@ -209,14 +221,33 @@ function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
   tr.setMeta(loroSyncPluginKey, {
     type: "non-local-updates",
   });
-  view.dispatch(tr);
-
-  if (anchor == null) {
-    return;
+  // Restore the selection in the same transaction. Doing it from a timer
+  // leaves the caret at the end of the replaced document until the timer
+  // fires, and a timer scheduled for an older event can overwrite a newer
+  // local selection.
+  if (anchor != null) {
+    const anchorPos = cursorToAbsolutePosition(anchor, state.doc, mapping)[0];
+    const focusPos = focus
+      ? cursorToAbsolutePosition(focus, state.doc, mapping)[0]
+      : anchorPos;
+    const size = tr.doc.content.size;
+    if (
+      anchorPos != null &&
+      focusPos != null &&
+      anchorPos >= 0 &&
+      focusPos >= 0 &&
+      anchorPos <= size &&
+      focusPos <= size
+    ) {
+      tr.setSelection(
+        TextSelection.between(
+          tr.doc.resolve(anchorPos),
+          tr.doc.resolve(focusPos),
+        ),
+      );
+    }
   }
-  setTimeout(() => {
-    syncCursorsToPmSelection(view, anchor, focus);
-  });
+  view.dispatch(tr);
 }
 
 /**
