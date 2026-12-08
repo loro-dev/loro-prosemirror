@@ -2,10 +2,11 @@ import {
   type ContainerID,
   Cursor,
   LoroList,
+  LoroMap,
   LoroText,
   type PeerID,
 } from "loro-crdt";
-import { Node } from "prosemirror-model";
+import { Node, type ResolvedPos } from "prosemirror-model";
 import { EditorState, Plugin, PluginKey, Selection } from "prosemirror-state";
 import {
   Decoration,
@@ -294,6 +295,43 @@ function getByValue(map: Map<ContainerID, Node | Node[]>, searchValue: Node) {
   }
 }
 
+function getContainerIdOf(node: Node, mapping: LoroNodeMapping) {
+  return (
+    WEAK_NODE_TO_LORO_CONTAINER_MAPPING.get(node) ?? getByValue(mapping, node)
+  );
+}
+
+/**
+ * Finds the container of the node the position is in by walking down from the
+ * root container. The same node object can appear at several places in the
+ * document (e.g. after copy-dragging a block), and each place has its own
+ * container, so looking the node up directly may return another copy.
+ */
+function getContainerIdAt(
+  pos: ResolvedPos,
+  doc: LoroDocType,
+  mapping: LoroNodeMapping,
+): ContainerID | undefined {
+  let loroId = getContainerIdOf(pos.node(0), mapping);
+  for (let depth = 0; loroId && depth < pos.depth; depth++) {
+    const children = doc.getMap(loroId as any).get(CHILDREN_KEY);
+    const child =
+      children.length === pos.node(depth).childCount
+        ? children.get(pos.index(depth))
+        : undefined;
+    if (
+      !(child instanceof LoroMap) ||
+      mapping.get(child.id) !== pos.node(depth + 1)
+    ) {
+      loroId = undefined;
+      break;
+    }
+    loroId = child.id;
+  }
+
+  return loroId ?? getContainerIdOf(pos.node(pos.depth), mapping);
+}
+
 function absolutePositionToCursor(
   pmRootNode: Node,
   anchor: number,
@@ -301,12 +339,9 @@ function absolutePositionToCursor(
   mapping: LoroNodeMapping,
 ): Cursor | undefined {
   const pos = pmRootNode.resolve(anchor);
-  const nodeParent = pos.node(pos.depth);
   const offset = pos.parentOffset;
 
-  const loroId =
-    WEAK_NODE_TO_LORO_CONTAINER_MAPPING.get(nodeParent) ??
-    getByValue(mapping, nodeParent);
+  const loroId = getContainerIdAt(pos, doc, mapping);
   if (!loroId) {
     if (anchor > 1) {
       console.error("Cannot find the loroNode");
