@@ -38,7 +38,7 @@ export const LoroUndoPlugin = (props: LoroUndoPluginProps): Plugin => {
           isUndoing: { current: false },
         };
       },
-      apply: (_tr, state, oldEditorState, _newEditorState) => {
+      apply: (tr, state, oldEditorState, _newEditorState) => {
         const undoState = loroUndoPluginKey.getState(oldEditorState);
         const loroState = loroSyncPluginKey.getState(oldEditorState);
         if (!undoState || !loroState) {
@@ -47,7 +47,7 @@ export const LoroUndoPlugin = (props: LoroUndoPluginProps): Plugin => {
 
         const canUndo = undoState.undoManager.canUndo();
         const canRedo = undoState.undoManager.canRedo();
-        {
+        if (tr.docChanged) {
           const { anchor, focus } = convertPmSelectionToCursors(
             oldEditorState.doc,
             oldEditorState.selection,
@@ -57,6 +57,9 @@ export const LoroUndoPlugin = (props: LoroUndoPluginProps): Plugin => {
             anchor: anchor ?? null,
             focus: focus ?? null,
           };
+        }
+        if (canUndo === state.canUndo && canRedo === state.canRedo) {
+          return state;
         }
         return {
           ...state,
